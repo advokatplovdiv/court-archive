@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,12 +33,18 @@ UPDATE_WEEKS = 4                         # след като стигне 2015 �
 PAUSE = float(os.environ.get("PAUSE", "1.0"))          # секунди между заявките
 MAX_MINUTES = float(os.environ.get("MAX_MINUTES", "320"))
 COMMIT_EVERY = 30 * 60                   # междинно записване в GitHub на всеки 30 минути
+FAIL_LIMIT = 10                          # след толкова поредни отказа на сървъра - пауза
+RETRY_FIRST = 2 * 60                     # първа пауза 2 минути и проба
+RETRY_NEXT = 10 * 60                     # после на 10 минути, докато сървърът тръгне
+FAILS = 0
+STOP = False                             # сървърът отказва до края на времето - пускането спира
+PAUSED_MIN = 0                           # минути пауза в това пускане (>0 -> пускането завършва като неуспешно)
 ACT_KINDS = ["5001", "5002", "5003", "5004", "5005", "5006"]
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 STATE = ROOT / "state"
-RUN_ID = dt.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+RUN_ID = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
 T0 = time.time()
 LAST_COMMIT = time.time()
 
@@ -57,6 +64,89 @@ def bg(d):
     return d.strftime("%d.%m.%Y")
 
 
+# ---------- имейл при пауза (Gmail; данните са в secrets на хранилището) ----------
+LAST_MAIL = 0.0
+
+
+def send_alert(subject, body, force=False):
+    """Праща имейл; най-много един на час, освен ако force."""
+    global LAST_MAIL
+    sender = os.environ.get("MAIL_FROM", "")
+    to = os.environ.get("MAIL_TO", "")
+    pw = os.environ.get("GMAIL_APP_PASSWORD", "")
+    if not (sender and to and pw):
+        log("  (няма данни за имейл - не пращам)")
+        return
+    if not force and time.time() - LAST_MAIL < 3600:
+        return
+    try:
+        import smtplib
+        from email.mime.text import MIMEText
+        repo = os.environ.get("GITHUB_REPOSITORY", "архив")
+        run = os.environ.get("GITHUB_RUN_ID", "")
+        link = f"https://github.com/{repo}/actions/runs/{run}" if run else ""
+        msg = MIMEText(f"{body}\n\nХранилище: {repo}\n{link}\n", "plain", "utf-8")
+        msg["Subject"] = subject
+        msg["From"] = sender
+        msg["To"] = to
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=60) as smtp:
+            smtp.login(sender, pw)
+            smtp.send_message(msg)
+        LAST_MAIL = time.time()
+        log("  изпратен имейл:", subject)
+    except Exception as e:  # noqa
+        log("  имейлът не тръгна:", e)
+
+
+# ---------- защита: сървърът отказва ----------
+
+def server_ok(ok, url):
+    """Брои поредните откази (грешка или мрежов проблем). След FAIL_LIMIT - пауза и проба."""
+    global FAILS
+    if STOP:
+        return
+    if ok:
+        FAILS = 0
+        return
+    FAILS += 1
+    if FAILS >= FAIL_LIMIT:
+        wait_server(url)
+
+
+def wait_server(url):
+    """Пауза 2 минути и проба; ако пак отказва - на 10 минути, докато тръгне или свърши времето."""
+    global FAILS, PAUSED_MIN, STOP
+    log(f"ПАУЗА: {FAILS} поредни отказа на сървъра")
+    send_alert(f"Архив: ПАУЗА - {', '.join(COURTS)} - сървърът отказва",
+               f"{FAILS} поредни отказа от {url.split('/')[2]}.\n"
+               f"Скриптът чака 2 минути, после пробва на всеки 10 минути, докато сървърът тръгне.")
+    try:
+        save_all_states()
+        git_commit(f"ПАУЗА - сървърът отказва {RUN_ID}")
+    except Exception as e:  # noqa
+        log("  не успях да запиша:", e)
+    wait = RETRY_FIRST
+    while time_left() > wait + 300:
+        log(f"  пауза {wait // 60} минути и проба")
+        time.sleep(wait)
+        PAUSED_MIN += wait // 60
+        try:
+            r = S.get(url, timeout=120)
+            good = r.status_code == 200 and bool(r.content)
+        except requests.RequestException:
+            good = False
+        if good:
+            log(f"  сървърът пак отговаря (пауза общо {PAUSED_MIN} мин) - продължавам")
+            FAILS = 0
+            return
+        wait = RETRY_NEXT
+    log("  сървърът още отказва, а времето свършва - спирам; седмицата остава за следващото пускане")
+    STOP = True
+    send_alert(f"Архив: СПРЯ - {', '.join(COURTS)} - сървърът още отказва",
+               f"Сървърът отказва вече {PAUSED_MIN} минути и времето на пускането свърши.\n"
+               f"Следващото пускане по график ще продължи оттам.", force=True)
+
+
 # ---------- списък с актове ----------
 
 def fetch_list(base, d1, d2, kind=""):
@@ -67,12 +157,16 @@ def fetch_list(base, d1, d2, kind=""):
             r = S.get(url, timeout=120)
             time.sleep(PAUSE)
             if r.status_code == 200 and "Fatal error" not in r.text:
+                server_ok(True, url)
                 return parse_list(r.text)
             log(f"  грешка {r.status_code} / Fatal: {bg(d1)}-{bg(d2)} вид {kind or 'всички'}")
+            if r.status_code != 200:          # Fatal error при голям списък не е отказ - делим по дни
+                server_ok(False, url)
             return None
         except requests.RequestException as e:
             log("  мрежова грешка:", e)
             time.sleep(10 * (attempt + 1))
+    server_ok(False, url)
     return None
 
 
@@ -146,13 +240,40 @@ def download(guid):
             r = S.get(url, timeout=120)
             time.sleep(PAUSE)
             if r.status_code == 200 and r.content:
+                server_ok(True, url)
                 return r.content, r.headers.get("Content-Type", "")
             log(f"  файл {guid}: {r.status_code}")
+            server_ok(False, url)
             return None, ""
         except requests.RequestException as e:
             log("  мрежова грешка:", e)
             time.sleep(10 * (attempt + 1))
+    server_ok(False, url)
     return None, ""
+
+
+def decode_bytes(data):
+    """Разпознава кодировката: UTF-16 (с или без BOM), UTF-8, иначе cp1251."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace")
+    if len(data) > 4 and b"\x00" in data[:400]:
+        enc = "utf-16-be" if data[0] == 0 else "utf-16-le"
+        return data.decode(enc, errors="replace")
+    if data[:3] == b"\xef\xbb\xbf":
+        data = data[3:]
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("cp1251", errors="replace")
+
+
+def html_text(txt):
+    soup = BeautifulSoup(txt, "html.parser")
+    for t in soup(["style", "script", "head"]):
+        t.decompose()
+    out = soup.get_text("\n")
+    out = re.sub(r"[ \t\xa0]+", " ", out)
+    return re.sub(r"\n\s*\n+", "\n\n", out).strip()
 
 
 def to_text(data):
@@ -167,9 +288,9 @@ def to_text(data):
         if head.lstrip().startswith(b"{\\rtf"):
             from striprtf.striprtf import rtf_to_text
             return "rtf", rtf_to_text(data.decode("cp1251", errors="ignore"))
-        txt = data.decode("utf-8", errors="ignore")
-        if "<html" in txt[:2000].lower() or "<body" in txt[:5000].lower():
-            return "html", BeautifulSoup(txt, "html.parser").get_text("\n")
+        txt = decode_bytes(data)
+        if "<html" in txt[:2000].lower() or "<body" in txt[:5000].lower() or "<style" in txt[:2000].lower():
+            return "html", html_text(txt)
         return "txt", txt
     except Exception as e:  # noqa
         return "error", f"[грешка при извличане: {e}]"
@@ -242,7 +363,7 @@ def load_state(court):
         return json.loads(p.read_text())
     today = dt.date.today()
     end = today + dt.timedelta(days=(6 - today.weekday()))   # неделя на текущата седмица
-    return {"cursor": end.isoformat(), "backfill_done": False}
+    return {"cursor": end.isoformat(), "backfill_done": False, "text_ver": TEXT_VER}
 
 
 def save_state(court, st):
@@ -254,11 +375,22 @@ def git_commit(msg):
     global LAST_COMMIT
     for s in STORES.values():
         s.flush()
-    subprocess.run(["git", "add", "-A"], cwd=ROOT)
-    if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=ROOT).returncode != 0:
-        subprocess.run(["git", "commit", "-q", "-m", msg], cwd=ROOT)
-        subprocess.run(["git", "push", "-q"], cwd=ROOT)
+    push_safe(["data", "state"], msg)
     LAST_COMMIT = time.time()
+
+
+def push_safe(paths, msg):
+    """Записва в GitHub; ако друг скрипт е записал междувременно, първо взима неговите промени."""
+    subprocess.run(["git", "add", "-A", *paths], cwd=ROOT)
+    if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=ROOT).returncode == 0:
+        return
+    subprocess.run(["git", "commit", "-q", "-m", msg], cwd=ROOT)
+    for i in range(6):
+        subprocess.run(["git", "pull", "-q", "--rebase", "-X", "theirs"], cwd=ROOT)
+        if subprocess.run(["git", "push", "-q"], cwd=ROOT).returncode == 0:
+            return
+        time.sleep(10 * (i + 1))
+    log("ВНИМАНИЕ: не успях да запиша в GitHub")
 
 
 # ---------- основен цикъл ----------
@@ -267,24 +399,36 @@ def process_week(court, base, store, d1, d2):
     rows = list_period(base, d1, d2)
     new = [r for r in rows if r["guid"] not in store.done]
     log(f"{court} {bg(d1)}-{bg(d2)}: с файл {len(rows)}, нови {len(new)}")
+    missed = []
     for r in new:
-        if time_left() < 300:
+        if time_left() < 300 or STOP:
             return False
-        data, ctype = download(r["guid"])
-        if data is None:
-            continue
-        fmt, text = to_text(data)
-        rec = dict(r, court=court, fmt=fmt, text=clean(text))
-        if r["motives_guid"]:
-            mdata, _ = download(r["motives_guid"])
-            if mdata:
-                mfmt, mtext = to_text(mdata)
-                rec["motives_text"] = clean(mtext)
-        rec["fetched"] = dt.date.today().isoformat()
-        store.add(rec)
-        if time.time() - LAST_COMMIT > COMMIT_EVERY:
-            save_all_states()
-            git_commit(f"Архив: междинно записване {RUN_ID}")
+        if not fetch_act(court, store, r):
+            missed.append(r)
+    if STOP:
+        return False
+    if missed:                                   # досваляне на неуспелите от седмицата
+        got = sum(1 for r in missed if time_left() > 300 and fetch_act(court, store, r))
+        log(f"  досвалени {got} от {len(missed)} неуспели")
+    return True
+
+
+def fetch_act(court, store, r):
+    data, ctype = download(r["guid"])
+    if data is None:
+        return False
+    fmt, text = to_text(data)
+    rec = dict(r, court=court, fmt=fmt, text=clean(text))
+    if r["motives_guid"]:
+        mdata, _ = download(r["motives_guid"])
+        if mdata:
+            mfmt, mtext = to_text(mdata)
+            rec["motives_text"] = clean(mtext)
+    rec["fetched"] = dt.date.today().isoformat()
+    store.add(rec)
+    if time.time() - LAST_COMMIT > COMMIT_EVERY:
+        save_all_states()
+        git_commit(f"Архив: междинно записване {RUN_ID}")
     return True
 
 
@@ -297,7 +441,20 @@ def save_all_states():
         save_state(c, st)
 
 
+TEXT_VER = 2   # при промяна в извличането на текста старите данни се изтриват и се свалят наново
+
+
+def reset_old(c):
+    p = STATE / f"{c}.json"
+    if p.exists() and json.loads(p.read_text()).get("text_ver") != TEXT_VER:
+        shutil.rmtree(DATA / c, ignore_errors=True)
+        p.unlink()
+        log(f"{c}: старите данни са с грешно извлечен текст - изтрити, започва отначало")
+
+
 def main():
+    for c in COURTS:
+        reset_old(c)
     for c in COURTS:
         STATES[c] = load_state(c)
         STORES[c] = Store(c)
@@ -313,7 +470,7 @@ def main():
 
     # 2) обхождане назад, редувайки двата съда по седмица
     active = [c for c in COURTS if not STATES[c].get("backfill_done")]
-    while active and time_left() > 300:
+    while active and time_left() > 300 and not STOP:
         for c in list(active):
             st = STATES[c]
             d2 = dt.date.fromisoformat(st["cursor"])
@@ -330,9 +487,13 @@ def main():
                 break
 
     save_all_states()
-    git_commit(f"Архив: {RUN_ID}")
+    git_commit(f"Архив: {RUN_ID}" + (f" (паузи {PAUSED_MIN} мин)" if PAUSED_MIN else ""))
     for c, st in STATES.items():
         log(f"{c}: следваща седмица назад до {st['cursor']}, свалени общо {len(STORES[c].done)}")
+    if PAUSED_MIN:
+        log(f"ВНИМАНИЕ: сървърът отказваше, паузи общо {PAUSED_MIN} мин - пускането се отбелязва като неуспешно")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
