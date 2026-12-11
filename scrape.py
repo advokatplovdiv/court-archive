@@ -25,7 +25,7 @@ import requests
 from bs4 import BeautifulSoup
 
 COURTS = {
-    # os_plovdiv е преместен в court-archive-os-plovdiv (11.12.2026)
+    "os_plovdiv": "https://plovdiv-os.justice.bg/bg/3935",
     "rs_plovdiv": "https://plovdiv-rs.justice.bg/bg/9885",
 }
 START_LIMIT = dt.date(2021, 1, 1)      # докъде назад (по-старите - от dela.bg, court-archive-dela)
